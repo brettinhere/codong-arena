@@ -1,0 +1,394 @@
+// ═══════════════════════════════════════════════════════════
+//  🏟️  Codong Arena — AI Code Generation Benchmark Server
+//  The first application built with Codong language
+//  Human's first AI-native programming language application
+// ═══════════════════════════════════════════════════════════
+
+// Load env (silently ignore if .env not found)
+cwd = fs.cwd()
+env_path = fs.join(cwd, ".env")
+if fs.exists(env_path) {
+    env.load(env_path)
+}
+
+// Database setup
+db_path = fs.join(cwd, "arena.db")
+db.connect("file:" + db_path)
+
+db.query("CREATE TABLE IF NOT EXISTS runs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id     TEXT NOT NULL,
+    model       TEXT NOT NULL,
+    status      TEXT DEFAULT 'running',
+    started_at  TEXT,
+    finished_at TEXT
+)")
+
+db.query("CREATE TABLE IF NOT EXISTS runs_detail (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id       INTEGER REFERENCES runs(id),
+    lang         TEXT NOT NULL,
+    code         TEXT,
+    token_total  INTEGER DEFAULT 0,
+    token_in     INTEGER DEFAULT 0,
+    token_out    INTEGER DEFAULT 0,
+    gen_time_ms  INTEGER DEFAULT 0,
+    lines        INTEGER DEFAULT 0,
+    cost_usd     REAL DEFAULT 0,
+    pass_count   INTEGER DEFAULT 0,
+    fail_count   INTEGER DEFAULT 0,
+    test_details TEXT,
+    status       TEXT DEFAULT 'pending',
+    created_at   TEXT
+)")
+
+db.query("CREATE INDEX IF NOT EXISTS idx_runs_task ON runs(task_id)")
+db.query("CREATE INDEX IF NOT EXISTS idx_detail_run ON runs_detail(run_id)")
+db.query("CREATE INDEX IF NOT EXISTS idx_detail_lang ON runs_detail(lang)")
+
+// ═══ Task Definitions ═══
+
+TASKS = {
+    "t1_todo_crud": {
+        id: "t1_todo_crud",
+        name: "TODO CRUD API",
+        difficulty: 2,
+        description: "Full REST API with SQLite — 5 routes, filters, error handling",
+        test_count: 12,
+        prompt_base: """Build a TODO list REST API on port __PORT__ with SQLite storage:
+- POST   /todos        Create todo with title and done=false, return 201
+- GET    /todos        List all todos, support ?done=true/false filter
+- GET    /todos/:id    Get single todo by ID, 404 if not found
+- PUT    /todos/:id    Update todo title and/or done status
+- DELETE /todos/:id    Delete todo, return 204
+- Use SQLite database at ./todo.db
+- Return JSON errors with appropriate status codes"""
+    },
+    "t2_user_auth": {
+        id: "t2_user_auth",
+        name: "User Auth API",
+        difficulty: 2,
+        description: "Registration, login, token validation — password hashing + sessions",
+        test_count: 10,
+        prompt_base: """Build a user authentication REST API on port __PORT__ with SQLite:
+- POST  /register      Accept JSON with username and password, hash the password, store in SQLite users table, return 201 with user id and username
+- POST  /login         Accept username and password, verify against stored hash, return a session token (random string), store token in sessions table with user_id
+- GET   /me            Read Authorization header for token, look up session, return user info or 401
+- POST  /logout        Read token from Authorization header, delete session, return 200
+- GET   /users         List all users (id and username only, no passwords), return JSON array
+- Use SQLite database at ./auth.db
+- Hash passwords with a simple approach (e.g. prefix + reverse or basic transform, no external crypto library needed)
+- Return structured JSON errors for invalid input, wrong password, expired token"""
+    },
+    "t3_blog_api": {
+        id: "t3_blog_api",
+        name: "Blog Posts API",
+        difficulty: 2,
+        description: "Posts CRUD with tags, search, pagination — relational data",
+        test_count: 11,
+        prompt_base: """Build a blog posts REST API on port __PORT__ with SQLite:
+- POST   /posts         Create post with title, body, author, tags (comma-separated string), return 201
+- GET    /posts         List all posts with pagination: ?page=1&limit=10 (default page=1, limit=10), return JSON with posts array and total count
+- GET    /posts/:id     Get single post by ID, 404 if not found
+- PUT    /posts/:id     Update post title, body, or tags
+- DELETE /posts/:id     Delete post, return 204
+- GET    /posts/search?q=keyword  Search posts where title or body contains the keyword, return matching posts
+- GET    /posts/by/:author  Get all posts by a specific author
+- Use SQLite database at ./blog.db
+- Each post has: id, title, body, author, tags, created_at (ISO timestamp)
+- Return structured JSON errors with appropriate status codes"""
+    }
+}
+
+// ═══ Language Prompt Templates ═══
+
+// Load Codong SPEC for AI injection
+codong_spec_path = fs.join(cwd, "codong_spec_prompt.txt")
+CODONG_SPEC = ""
+if fs.exists(codong_spec_path) {
+    CODONG_SPEC = fs.read(codong_spec_path)
+    print("   Codong SPEC loaded: {CODONG_SPEC.len()} chars")
+}
+
+// Build system message (cached) and user prompt (per-request) separately
+fn build_system_msg(lang) {
+    match lang {
+        "codong"     => return CODONG_SPEC + "\nYou are an expert Codong programmer. Output ONLY raw executable code. No markdown, no code fences, no explanations."
+        "python"     => return "You are an expert Python programmer. Use Flask and sqlite3. Output ONLY raw executable code. No markdown, no code fences, no explanations, no pip install."
+        "javascript" => return "You are an expert Node.js programmer. Use Express and better-sqlite3. Assume packages installed. Output ONLY raw executable code. No markdown, no code fences."
+        "java"       => return "You are an expert Java programmer. Use com.sun.net.httpserver and JDBC with SQLite. Single file, no build tools. Output ONLY raw executable code."
+        "go"         => return "You are an expert Go programmer. Use net/http and database/sql with modernc.org/sqlite. Single main.go. Output ONLY raw executable code."
+        _ => return "Output ONLY raw executable code."
+    }
+}
+
+fn build_prompt(lang, task, port) {
+    base = task.prompt_base.replace("__PORT__", to_string(port))
+    return "Complete this task:\n\n" + base
+}
+
+// ═══ Cost Calculation ═══
+
+fn calc_cost(model, token_in, token_out) {
+    // Pricing per 1M tokens (as of 2024)
+    match true {
+        model.contains("claude-3-5-sonnet") => return (token_in * 3.0 + token_out * 15.0) / 1000000
+        model.contains("claude-3-opus")     => return (token_in * 15.0 + token_out * 75.0) / 1000000
+        model.contains("gpt-4o")            => return (token_in * 2.5 + token_out * 10.0) / 1000000
+        model.contains("gpt-4-turbo")       => return (token_in * 10.0 + token_out * 30.0) / 1000000
+        _ => return (token_in * 3.0 + token_out * 15.0) / 1000000
+    }
+}
+
+fn count_lines(code) {
+    lines = code.split("\n")
+    count = 0
+    for line in lines {
+        trimmed = line.trim()
+        if trimmed.len() > 0 {
+            if !trimmed.starts_with("//") {
+                if !trimmed.starts_with("#") {
+                    count += 1
+                }
+            }
+        }
+    }
+    return count
+}
+
+// ═══ LLM Runner ═══
+
+fn run_language(run_id, lang, task, model, port) {
+    system_msg = build_system_msg(lang)
+    prompt = build_prompt(lang, task, port)
+
+    start_ts = time.now()
+
+    // Call LLM API with system (cached) + prompt (per-request)
+    resp = llm.ask(
+        model: model,
+        prompt: prompt,
+        system: system_msg,
+        cache: true
+    )
+
+    gen_time = time.since(start_ts).ms
+
+    code = resp.text
+    if code == null {
+        code = ""
+    }
+
+    // Clean code (remove markdown fences if present)
+    if code.starts_with("```") {
+        lines = code.split("\n")
+        clean_lines = []
+        for line in lines {
+            if !line.starts_with("```") {
+                clean_lines.push(line)
+            }
+        }
+        code = clean_lines.join("\n")
+    }
+
+    token_in = 0
+    token_out = 0
+    if resp.usage != null {
+        token_in = resp.usage.prompt_tokens
+        token_out = resp.usage.completion_tokens
+    }
+    token_total = token_in + token_out
+    cost = calc_cost(model, token_in, token_out)
+    lines = count_lines(code)
+
+    return {
+        lang: lang,
+        code: code,
+        token_total: token_total,
+        token_in: token_in,
+        token_out: token_out,
+        gen_time_ms: gen_time,
+        lines: lines,
+        cost_usd: cost,
+        pass_count: 0,
+        fail_count: 0,
+        test_details: "[]",
+        status: "generated"
+    }
+}
+
+// ═══ HTTP Server ═══
+
+server = web.serve(port: to_number(env.get("PORT", "8080")))
+
+// Middleware
+server.use(web.middleware.cors())
+server.use(web.middleware.logger())
+server.use(web.middleware.recover())
+
+// ═══ API Routes ═══
+
+// Get available tasks
+server.get("/api/tasks", fn(req) {
+    task_list = []
+    for entry in TASKS.entries() {
+        t = entry[1]
+        task_list.push({
+            id: t.id,
+            name: t.name,
+            difficulty: t.difficulty,
+            description: t.description,
+            test_count: t.test_count
+        })
+    }
+    return web.json({tasks: task_list})
+})
+
+// Get available models
+server.get("/api/models", fn(req) {
+    return web.json({models: [
+        {id: "claude-sonnet-4-20250514", name: "Claude Sonnet 4", provider: "anthropic"},
+        {id: "claude-3-5-haiku-20241022", name: "Claude 3.5 Haiku", provider: "anthropic"},
+        {id: "gpt-4o", name: "GPT-4o", provider: "openai"},
+        {id: "gpt-4-turbo", name: "GPT-4 Turbo", provider: "openai"}
+    ]})
+})
+
+// Trigger a competition run
+server.post("/api/run", fn(req) {
+    task_id = req.body.task_id
+    model = req.body.model
+    if model == null { model = "claude-3-5-sonnet-20241022" }
+
+    task = TASKS[task_id]
+    if task == null {
+        return web.json({error: "Unknown task: {task_id}"}, 400)
+    }
+
+    run = db.insert("runs", {
+        task_id: task_id,
+        model: model,
+        status: "running",
+        started_at: time.now_iso()
+    })
+    run_id = run.id
+
+    // For MVP: run Codong and Python sequentially
+    languages = ["codong", "python", "javascript", "java", "go"]
+    base_port = 19000
+
+    for i in range(0, languages.len()) {
+        lang = languages[i]
+        port = base_port + (run_id * 10) + i
+
+        // Update status: generating
+        db.insert("runs_detail", {
+            run_id: run_id,
+            lang: lang,
+            status: "generating",
+            created_at: time.now_iso()
+        })
+
+        // Broadcast progress
+        server.ws_broadcast("/ws", json.stringify({
+            msg_type: "progress",
+            run_id: run_id,
+            lang: lang,
+            status: "generating"
+        }))
+
+        // Run LLM generation
+        result = run_language(run_id, lang, task, model, port)
+
+        // Save result
+        db.update("runs_detail",
+            {run_id: run_id, lang: lang},
+            {
+                code: result.code,
+                token_total: result.token_total,
+                token_in: result.token_in,
+                token_out: result.token_out,
+                gen_time_ms: result.gen_time_ms,
+                lines: result.lines,
+                cost_usd: result.cost_usd,
+                status: "completed"
+            }
+        )
+
+        // Broadcast completed
+        server.ws_broadcast("/ws", json.stringify({
+            msg_type: "result",
+            run_id: run_id,
+            lang: lang,
+            data: result
+        }))
+    }
+
+    // Mark run as finished
+    db.update("runs", {id: run_id}, {
+        status: "completed",
+        finished_at: time.now_iso()
+    })
+
+    return web.json({run_id: run_id, status: "completed"}, 202)
+})
+
+// Get a specific run's results
+server.get("/api/run/:id", fn(req) {
+    run_id = to_number(req.param("id"))
+    run = db.find_one("runs", {id: run_id})
+    if run == null {
+        return web.json({error: "Run not found"}, 404)
+    }
+
+    details = db.find("runs_detail", {run_id: run_id})
+    return web.json({run: run, details: details})
+})
+
+// Get history
+server.get("/api/history", fn(req) {
+    limit = to_number(req.query("limit"))
+    if limit == null { limit = 50 }
+    if limit == 0 { limit = 50 }
+
+    runs = db.query("SELECT r.*, GROUP_CONCAT(rd.lang || ':' || rd.token_total) as summary FROM runs r LEFT JOIN runs_detail rd ON r.id = rd.run_id GROUP BY r.id ORDER BY r.started_at DESC LIMIT ?", [limit])
+    return web.json({runs: runs})
+})
+
+// Get aggregate stats
+server.get("/api/stats", fn(req) {
+    stats = db.query("
+        SELECT lang,
+               AVG(token_total) as avg_tokens,
+               AVG(gen_time_ms) as avg_time_ms,
+               AVG(lines) as avg_lines,
+               AVG(CASE WHEN status='completed' THEN 1.0 ELSE 0.0 END) as pass_rate,
+               COUNT(*) as total_runs,
+               AVG(cost_usd) as avg_cost
+        FROM runs_detail
+        WHERE status='completed'
+        GROUP BY lang
+        ORDER BY avg_tokens ASC
+    ", [])
+    return web.json({stats: stats})
+})
+
+// WebSocket for real-time updates
+server.ws("/ws", fn(conn) {
+    conn.on("message", fn(msg) {
+        data = json.parse(msg)
+        if data != null {
+            if data.msg_type == "subscribe" {
+                // Client subscribes to a specific run
+                print("Client subscribed to run: {data.run_id}")
+            }
+        }
+    })
+})
+
+// Serve frontend SPA
+server.use(web.static("./frontend/dist", {spa: true}))
+
+print("🏟️  Codong Arena running on http://localhost:{env.get("PORT", "8080")}")
+print("   Tasks: {TASKS.len()} available")
+print("   Database: arena.db")
